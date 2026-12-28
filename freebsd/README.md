@@ -9,7 +9,7 @@ Unofficial FreeBSD 15 amd64 packages of [fdrive](https://github.com/mickael-kerj
 
 ## Install
 
-As root, with one or both downloaded packages:
+As root, with one or both packages from the [releases](../../../releases):
 
 ```sh
 pkg install ./fdrive-gtk-<version>.pkg
