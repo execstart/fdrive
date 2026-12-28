@@ -1,0 +1,3 @@
+# Package revisions, one "<full upstream commit> <revision>" per line.
+# A commit that is not listed gets no revision. Add or raise one to rebuild a commit after a
+# change here, so that pkg sees an upgrade and a new release is made.

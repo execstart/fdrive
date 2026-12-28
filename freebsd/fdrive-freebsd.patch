@@ -1,0 +1,281 @@
+diff --git a/crates/fdrive-gtk/Cargo.toml b/crates/fdrive-gtk/Cargo.toml
+index a2f70dd..9a07907 100644
+--- a/crates/fdrive-gtk/Cargo.toml
++++ b/crates/fdrive-gtk/Cargo.toml
+@@ -16,7 +16,7 @@ regex = "1"
+ log = "0.4"
+ env_logger = "0.11"
+ 
+-[target.'cfg(target_os = "linux")'.dependencies]
++[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+ libc = "0.2"
+ gtk = "0.15"
+ libayatana-appindicator = "0.2"
+diff --git a/crates/fdrive-gtk/src/main.rs b/crates/fdrive-gtk/src/main.rs
+index f4a2857..5f89456 100644
+--- a/crates/fdrive-gtk/src/main.rs
++++ b/crates/fdrive-gtk/src/main.rs
+@@ -10,8 +10,18 @@ use fdrive_gtk::gui::{self, Boot, Credentials, Status, Tray, TrayEvent};
+ use fdrive_linux::session;
+ use tokio::sync::mpsc::UnboundedReceiver;
+ 
++fn main() -> Result<(), Box<dyn std::error::Error>> {
++    // The sign in page crashes in libatk-bridge on FreeBSD. NO_AT_BRIDGE=0 turns the bridge back on.
++    // Set before any thread starts, as changing the environment later is not thread safe.
++    #[cfg(target_os = "freebsd")]
++    if std::env::var_os("NO_AT_BRIDGE").is_none() {
++        std::env::set_var("NO_AT_BRIDGE", "1");
++    }
++    run()
++}
++
+ #[tokio::main]
+-async fn main() -> Result<(), Box<dyn std::error::Error>> {
++async fn run() -> Result<(), Box<dyn std::error::Error>> {
+     let app::Setup {
+         mount,
+         data,
+diff --git a/crates/fdrive-linux/Cargo.toml b/crates/fdrive-linux/Cargo.toml
+index a8f39cf..5a077a5 100644
+--- a/crates/fdrive-linux/Cargo.toml
++++ b/crates/fdrive-linux/Cargo.toml
+@@ -22,7 +22,7 @@ log = "0.4"
+ clap = { version = "4", features = ["derive"] }
+ env_logger = "0.11"
+ 
+-[target.'cfg(target_os = "linux")'.dependencies]
++[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+ fuser = { version = "0.17", default-features = false }
+ libc = "0.2"
+ 
+diff --git a/crates/fdrive-linux/src/ipc.rs b/crates/fdrive-linux/src/ipc.rs
+index 775234f..877c643 100644
+--- a/crates/fdrive-linux/src/ipc.rs
++++ b/crates/fdrive-linux/src/ipc.rs
+@@ -18,8 +18,11 @@ pub enum Request {
+ }
+ 
+ pub fn socket_path() -> std::io::Result<PathBuf> {
+-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+-        .filter(|dir| !dir.is_empty())
++    let dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty());
++    // Most FreeBSD sessions have no XDG_RUNTIME_DIR, the data directory is private to the account too.
++    #[cfg(target_os = "freebsd")]
++    let dir = dir.or_else(|| Some(fdrive_linux::session::default_data().into_os_string()));
++    let dir = dir
+         .ok_or_else(|| std::io::Error::other("XDG_RUNTIME_DIR is not set"))?;
+     Ok(PathBuf::from(dir).join("fdrive.sock"))
+ }
+diff --git a/crates/fdrive-linux/src/session.rs b/crates/fdrive-linux/src/session.rs
+index c608c78..ff38c32 100644
+--- a/crates/fdrive-linux/src/session.rs
++++ b/crates/fdrive-linux/src/session.rs
+@@ -13,15 +13,41 @@ pub struct Session {
+     pub remote_watch: fdrive_core::engine::Watch,
+     pub adapter: Arc<Adapter>,
+     pub fuse: fuser::BackgroundSession,
++    mount: PathBuf,
+ }
+ 
+-pub async fn connect(creds: &store::Session, mount: &Path, data: &Path) -> Result<Session, Box<dyn std::error::Error>> {
++#[cfg(not(target_os = "freebsd"))]
++fn detach_stale(mount: &Path) {
+     if let Err(err) = std::fs::symlink_metadata(mount) {
+         if err.raw_os_error() == Some(libc::ENOTCONN) {
+             log::warn!("stale mount at {}, detaching", mount.display());
+             let _ = std::process::Command::new("fusermount3").arg("-uz").arg(mount).status();
+         }
+     }
++}
++
++// On FreeBSD the root of a dead FUSE mount still answers stat, only opening it fails.
++#[cfg(target_os = "freebsd")]
++fn detach_stale(mount: &Path) {
++    if let Err(err) = std::fs::read_dir(mount) {
++        if matches!(err.raw_os_error(), Some(libc::ENXIO | libc::ENOTCONN)) {
++            log::warn!("stale mount at {}, detaching", mount.display());
++            force_unmount(mount);
++        }
++    }
++}
++
++#[cfg(target_os = "freebsd")]
++fn force_unmount(mount: &Path) {
++    match std::process::Command::new("/sbin/umount").arg("-f").arg(mount).status() {
++        Ok(status) if status.success() => {}
++        Ok(status) => log::warn!("umount -f {}: {status}", mount.display()),
++        Err(err) => log::warn!("umount -f {}: {err}", mount.display()),
++    }
++}
++
++pub async fn connect(creds: &store::Session, mount: &Path, data: &Path) -> Result<Session, Box<dyn std::error::Error>> {
++    detach_stale(mount);
+     std::fs::create_dir_all(mount)?;
+     let sdk = Remote::builder(data).url(creds.url.clone()).token(creds.token.clone()).build()?;
+     store::remember(data, &creds.url, &creds.token);
+@@ -38,6 +64,7 @@ pub async fn connect(creds: &store::Session, mount: &Path, data: &Path) -> Resul
+         remote_watch: filesystem.watch(fuse.notifier()),
+         adapter,
+         fuse,
++        mount: mount.to_path_buf(),
+     })
+ }
+ 
+@@ -47,6 +74,7 @@ pub async fn disconnect(session: Session, data: &Path, forget: bool) {
+         adapter,
+         fuse,
+         remote_watch,
++        mount,
+     } = session;
+     drop(remote_watch);
+     if forget {
+@@ -59,7 +87,10 @@ pub async fn disconnect(session: Session, data: &Path, forget: bool) {
+     if fuse.guard.is_finished() {
+         let _ = fuse.join();
+     } else if let Err(err) = fuse.umount_and_join() {
+-        log::warn!("unmount: {err}");
++        log::warn!("unmount {}: {err}", mount.display());
++        // There is no lazy unmount on FreeBSD: a busy folder has to be forced off.
++        #[cfg(target_os = "freebsd")]
++        force_unmount(&mount);
+     }
+     if !forget {
+         adapter.system().flush(Duration::from_secs(30)).await;
+diff --git a/crates/fdrive-linux/src/wire.rs b/crates/fdrive-linux/src/wire.rs
+index 27ed1a6..a1c8cff 100644
+--- a/crates/fdrive-linux/src/wire.rs
++++ b/crates/fdrive-linux/src/wire.rs
+@@ -204,7 +204,7 @@ impl Filesystem for MountFs {
+         let Some(path) = self.wire.path(ino.0) else {
+             return reply.error(Errno::ENOENT);
+         };
+-        let is_thumbnailer = std::fs::read_link(format!("/proc/{}/exe", req.pid())).is_ok_and(|exe| {
++        let is_thumbnailer = process_exe(req.pid()).is_ok_and(|exe| {
+             let exe = exe.file_name().and_then(|exe| exe.to_str()).unwrap_or_default();
+             exe.ends_with("thumbnailer") || ["tumblerd"].contains(&exe)
+         });
+@@ -368,7 +368,7 @@ impl Filesystem for MountFs {
+         };
+         match name.to_str().and_then(|name| self.wire.adapter.fs().xattr().get(&path, name)) {
+             Some(value) => xattr_reply(reply, &value, size),
+-            None => reply.error(Errno::ENODATA),
++            None => reply.error(Errno::NO_XATTR),
+         }
+     }
+ 
+@@ -543,6 +543,28 @@ impl Wire {
+     }
+ }
+ 
++#[cfg(not(target_os = "freebsd"))]
++fn process_exe(pid: u32) -> std::io::Result<std::path::PathBuf> {
++    std::fs::read_link(format!("/proc/{pid}/exe"))
++}
++
++// procfs is not mounted by default on FreeBSD, the same answer comes from sysctl.
++#[cfg(target_os = "freebsd")]
++fn process_exe(pid: u32) -> std::io::Result<std::path::PathBuf> {
++    use std::os::unix::ffi::OsStrExt;
++    let mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PATHNAME, pid as libc::c_int];
++    let mut buf = [0u8; libc::PATH_MAX as usize];
++    let mut len = buf.len();
++    let rc = unsafe {
++        libc::sysctl(mib.as_ptr(), mib.len() as libc::c_uint, buf.as_mut_ptr().cast(), &mut len, std::ptr::null(), 0)
++    };
++    if rc != 0 {
++        return Err(std::io::Error::last_os_error());
++    }
++    let path = buf[..len].split(|b| *b == 0).next().unwrap_or_default();
++    Ok(std::path::PathBuf::from(OsStr::from_bytes(path)))
++}
++
+ fn xattr_reply(reply: ReplyXattr, data: &[u8], size: u32) {
+     if size == 0 {
+         reply.size(data.len() as u32);
+diff --git a/crates/fdrive-linux/src/xattr.rs b/crates/fdrive-linux/src/xattr.rs
+index 49a2173..6208cf9 100644
+--- a/crates/fdrive-linux/src/xattr.rs
++++ b/crates/fdrive-linux/src/xattr.rs
+@@ -5,6 +5,14 @@ use std::sync::Mutex;
+ use fdrive_core::path::RelPath;
+ use fuser::Errno;
+ 
++#[cfg(target_os = "linux")]
++use libc::{XATTR_CREATE, XATTR_REPLACE};
++// The FUSE protocol uses the Linux values, FreeBSD's libc does not define them.
++#[cfg(not(target_os = "linux"))]
++pub const XATTR_CREATE: i32 = 1;
++#[cfg(not(target_os = "linux"))]
++pub const XATTR_REPLACE: i32 = 2;
++
+ type Attrs = BTreeMap<String, Vec<u8>>;
+ 
+ pub struct XattrDb {
+@@ -38,11 +46,11 @@ impl XattrDb {
+     pub fn set(&self, path: &RelPath, name: &str, value: &[u8], flags: i32) -> Result<(), Errno> {
+         let mut map = self.map.lock().unwrap();
+         let exists = map.get(path).is_some_and(|attrs| attrs.contains_key(name));
+-        if flags & libc::XATTR_CREATE != 0 && exists {
++        if flags & XATTR_CREATE != 0 && exists {
+             return Err(Errno::EEXIST);
+         }
+-        if flags & libc::XATTR_REPLACE != 0 && !exists {
+-            return Err(Errno::ENODATA);
++        if flags & XATTR_REPLACE != 0 && !exists {
++            return Err(Errno::NO_XATTR);
+         }
+         map.entry(path.clone()).or_default().insert(name.to_string(), value.to_vec());
+         self.save(&map);
+@@ -66,8 +74,8 @@ impl XattrDb {
+ 
+     pub fn remove(&self, path: &RelPath, name: &str) -> Result<(), Errno> {
+         let mut map = self.map.lock().unwrap();
+-        let attrs = map.get_mut(path).ok_or(Errno::ENODATA)?;
+-        attrs.remove(name).ok_or(Errno::ENODATA)?;
++        let attrs = map.get_mut(path).ok_or(Errno::NO_XATTR)?;
++        attrs.remove(name).ok_or(Errno::NO_XATTR)?;
+         if attrs.is_empty() {
+             map.remove(path);
+         }
+diff --git a/crates/fdrive-linux/src/xattr_test.rs b/crates/fdrive-linux/src/xattr_test.rs
+index df8bbb9..2b7de30 100644
+--- a/crates/fdrive-linux/src/xattr_test.rs
++++ b/crates/fdrive-linux/src/xattr_test.rs
+@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
+ use fdrive_core::path::RelPath;
+ use fuser::Errno;
+ 
+-use super::XattrDb;
++use super::{XattrDb, XATTR_CREATE, XATTR_REPLACE};
+ 
+ struct TempFile(PathBuf);
+ 
+@@ -45,10 +45,10 @@ fn create_and_replace_flags() {
+     let file = TempFile::new();
+     let db = XattrDb::open(file.0.clone());
+     let path = RelPath::new("f");
+-    assert_err(db.set(&path, "user.a", b"x", libc::XATTR_REPLACE), Errno::ENODATA);
+-    db.set(&path, "user.a", b"x", libc::XATTR_CREATE).unwrap();
+-    assert_err(db.set(&path, "user.a", b"y", libc::XATTR_CREATE), Errno::EEXIST);
+-    db.set(&path, "user.a", b"y", libc::XATTR_REPLACE).unwrap();
++    assert_err(db.set(&path, "user.a", b"x", XATTR_REPLACE), Errno::NO_XATTR);
++    db.set(&path, "user.a", b"x", XATTR_CREATE).unwrap();
++    assert_err(db.set(&path, "user.a", b"y", XATTR_CREATE), Errno::EEXIST);
++    db.set(&path, "user.a", b"y", XATTR_REPLACE).unwrap();
+     assert_eq!(db.get(&path, "user.a").as_deref(), Some(b"y".as_slice()));
+ }
+ 
+@@ -68,11 +68,11 @@ fn remove_reports_missing() {
+     let file = TempFile::new();
+     let db = XattrDb::open(file.0.clone());
+     let path = RelPath::new("f");
+-    assert_err(db.remove(&path, "user.a"), Errno::ENODATA);
++    assert_err(db.remove(&path, "user.a"), Errno::NO_XATTR);
+     db.set(&path, "user.a", b"x", 0).unwrap();
+     db.remove(&path, "user.a").unwrap();
+     assert_eq!(db.get(&path, "user.a"), None);
+-    assert_err(db.remove(&path, "user.a"), Errno::ENODATA);
++    assert_err(db.remove(&path, "user.a"), Errno::NO_XATTR);
+ }
+ 
+ #[test]

@@ -1,3 +1,8 @@
+> [!IMPORTANT]
+> **This is an unofficial fork that only builds FreeBSD 15 packages of fdrive.** It is not made or supported by fdrive's developers. See [freebsd/README.md](freebsd/README.md) for the packages, how they are built and what is changed.
+>
+> fdrive itself is made at [mickael-kerjean/fdrive](https://github.com/mickael-kerjean/fdrive), where the official downloads for other systems are. Its own README follows.
+
 # What is this?
 
 Fdrive takes Dropbox's big idea of "a folder that syncs across your devices" and addresses its [infamous qualms](https://github.com/mickael-kerjean/filestash#why). Rather than creating yet another data silo, it works with the storage you already have and gives it the Dropbox++ treatment with better tooling, for both:

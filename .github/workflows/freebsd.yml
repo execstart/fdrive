@@ -1,0 +1,187 @@
+name: FreeBSD packages
+
+# Builds the newest commit of fdrive (github.com/mickael-kerjean/fdrive) as FreeBSD 15 amd64
+# packages, cross-compiled on Linux. The source comes from there, not from this fork.
+#
+# Once a day, a build starts if fdrive has a commit that was not built yet. A push that changes
+# freebsd/ or this file also builds, and so does Run workflow. The packages are workflow
+# artifacts; they are published as releases only while PUBLISH_RELEASES below is "true".
+on:
+  push:
+    branches: [master]
+    paths: ["freebsd/**", "!freebsd/README.md", ".github/workflows/freebsd.yml"]
+  schedule:
+    - cron: "47 4 * * *"
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "fdrive commit (empty: the newest one)"
+        type: string
+        default: ""
+
+# Only the job that publishes may write, and it runs no code of fdrive's.
+permissions:
+  contents: read
+
+env:
+  PUBLISH_RELEASES: "false"
+
+defaults:
+  run:
+    shell: bash # with pipefail
+
+concurrency:
+  group: freebsd-${{ github.ref }}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # to see the artifacts of earlier builds
+    outputs:
+      commit: ${{ steps.v.outputs.commit }}
+      pkgversion: ${{ steps.v.outputs.pkgversion }}
+      tag: ${{ steps.v.outputs.tag }}
+      artifact: ${{ steps.d.outputs.artifact }}
+      build: ${{ steps.d.outputs.build }}
+      publish: ${{ steps.d.outputs.publish }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - id: v
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: freebsd/version.sh "$COMMIT" | tee -a "$GITHUB_OUTPUT"
+
+      # An artifact exists only after a build that worked, also once its files have expired. So
+      # a commit that fails is tried again every day, and stays red until it is fixed.
+      - id: d
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PKGVERSION: ${{ steps.v.outputs.pkgversion }}
+          TAG: ${{ steps.v.outputs.tag }}
+          NEWEST: ${{ steps.v.outputs.newest }}
+        run: |
+          artifact=fdrive-$PKGVERSION-freebsd15-amd64
+          built=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$artifact&per_page=1" --jq '.total_count > 0')
+          released=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq "any(.[]; .ref == \"refs/tags/$TAG\")")
+          publish=false; build=true
+          if [ "$PUBLISH_RELEASES" = true ] && [ "$released" = false ] && [ "$NEWEST" = true ] && [ "$GITHUB_REF" = refs/heads/master ]; then publish=true; fi
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$publish" = false ] && { [ "$built" = true ] || [ "$released" = true ]; }; then build=false; fi
+          echo "$PKGVERSION: built=$built released=$released -> build=$build publish=$publish" | tee -a "$GITHUB_STEP_SUMMARY"
+          { echo "artifact=$artifact"; echo "build=$build"; echo "publish=$publish"; } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    # A standard runner: free for public repositories. The larger ones are billed.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      COMMIT: ${{ needs.check.outputs.commit }}
+      PKGVERSION: ${{ needs.check.outputs.pkgversion }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends clang lld llvm pkg-config zstd libbsd-dev libarchive-dev libssl-dev zlib1g-dev
+          rustup toolchain install stable --profile minimal --target x86_64-unknown-freebsd
+          rustup default stable
+
+      - name: Get fdrive's source and apply the FreeBSD port
+        run: freebsd/source.sh "$COMMIT" "$RUNNER_TEMP/fdrive"
+
+      - name: Get FreeBSD's libraries
+        run: freebsd/sysroot.py "$RUNNER_TEMP/sysroot" "$RUNNER_TEMP/deps"
+
+      # FreeBSD's own package tool, which also runs on Linux.
+      - name: Build pkg
+        env:
+          PKG_COMMIT: 8725e85fbdb16aa58c7bae9989744c6f044ebb41 # 2.5.1, branch release-2.5
+        run: |
+          git init -q "$RUNNER_TEMP/pkg" && cd "$RUNNER_TEMP/pkg"
+          git fetch -q --depth 1 https://github.com/freebsd/pkg.git "$PKG_COMMIT"
+          git checkout -q --detach FETCH_HEAD
+          (./configure && make -j"$(nproc)") > "$RUNNER_TEMP/pkg.log" 2>&1 || { tail -n 40 "$RUNNER_TEMP/pkg.log"; exit 1; }
+          src/pkg -v
+
+      - name: Compile
+        run: |
+          freebsd/cross-env.sh "$RUNNER_TEMP/sysroot" "$RUNNER_TEMP/bin" > "$RUNNER_TEMP/env"
+          while IFS='=' read -r key value; do export "$key=$value"; done < "$RUNNER_TEMP/env"
+          cd "$RUNNER_TEMP/fdrive"
+          cargo build --release --locked --target x86_64-unknown-freebsd -p fdrive-linux -p fdrive-gtk
+
+      - name: Check the programs
+        run: |
+          cd "$RUNNER_TEMP/fdrive/target/x86_64-unknown-freebsd/release"
+          "$GITHUB_WORKSPACE/freebsd/check-binary.py" fdrive "$RUNNER_TEMP/sysroot"
+          "$GITHUB_WORKSPACE/freebsd/check-binary.py" fdrive-gtk "$RUNNER_TEMP/sysroot" libwebkit2gtk-4.1.so.0 libsoup-3.0.so.0
+
+      - name: Make the packages
+        env:
+          ABI: FreeBSD:15:amd64
+          OSVERSION: "1500000"
+        run: |
+          PKG="$RUNNER_TEMP/pkg/src/pkg" STRIP=llvm-strip DEPS_FILE="$RUNNER_TEMP/deps" VERSION="$PKGVERSION" \
+            sh freebsd/make-pkg.sh "$RUNNER_TEMP/fdrive" "$RUNNER_TEMP/fdrive/target/x86_64-unknown-freebsd/release" out
+          for name in fdrive fdrive-gtk; do "$RUNNER_TEMP/pkg/src/pkg" info -d -l -F "out/$name-$PKGVERSION.pkg"; done
+          # The exact source and the build files, which the AGPL asks to be offered with the packages.
+          tar -czf "out/fdrive-$PKGVERSION-source.tar.gz" --exclude=.git --exclude=./target \
+            --transform "s|^\./|fdrive-$PKGVERSION/|" -C "$RUNNER_TEMP/fdrive" . \
+            -C "$GITHUB_WORKSPACE" ./freebsd ./.github/workflows/freebsd.yml
+          (cd out && sha256sum -- * | tee SHA256SUMS)
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: ${{ needs.check.outputs.artifact }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  publish:
+    needs: [check, build]
+    if: needs.check.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: ${{ needs.check.outputs.artifact }}
+          path: out
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+          PKGVERSION: ${{ needs.check.outputs.pkgversion }}
+        run: |
+          (cd out && sha256sum -c SHA256SUMS)
+          cat > notes.md <<EOF
+          Unofficial FreeBSD 15 amd64 packages of [fdrive](https://github.com/mickael-kerjean/fdrive), the Filestash drive client. They are not made or supported by fdrive's developers.
+
+          | Package | Contents |
+          |---|---|
+          | \`fdrive\` | Daemon and command line client |
+          | \`fdrive-gtk\` | Desktop tray application |
+
+          \`\`\`sh
+          pkg install ./fdrive-gtk-$PKGVERSION.pkg
+          \`\`\`
+
+          Built from fdrive's commit [\`${COMMIT:0:7}\`](https://github.com/mickael-kerjean/fdrive/commit/$COMMIT) with the FreeBSD port in this repository. The packages were compiled automatically and have not been run on FreeBSD before publishing. The source archive holds the exact source, under AGPL-3.0.
+          EOF
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "fdrive $PKGVERSION for FreeBSD 15" --notes-file notes.md out/*
